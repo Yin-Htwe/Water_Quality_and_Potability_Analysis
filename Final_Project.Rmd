@@ -1,0 +1,388 @@
+---
+title: "Water Quality and Potability Analysis"
+output:
+  html_document:
+    toc: true
+    theme: flatly
+    code_folding: hide
+    self_contained: true
+params:
+  csv_path: "water_potability.csv"
+---
+
+```{r setup, include=FALSE}
+library(ggplot2)
+library(dplyr)
+
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  fig.align = "center",
+  dpi = 130,
+  fig.width = 8,
+  fig.height = 5
+)
+
+theme_set(theme_minimal(base_size = 13) +
+  theme(plot.title = element_text(face = "bold"),
+        panel.grid.minor = element_blank()))
+
+csv_path <- params$csv_path
+
+if (!file.exists(csv_path)) {
+  stop("CSV file not found at: ", csv_path)
+}
+
+```
+
+## Overview
+
+This report examines how nine water-quality measurements vary across
+3,276 samples, compares samples by their recorded potability labels,
+and tests how closely Conductivity tracks Solids. Of the samples, 39.0%
+were labeled potable. The two potability groups had almost identical
+average pH, and the simple regression explained 0.019% of the variation
+in Solids.
+
+## 1. Basic Data Analysis
+
+### Data import
+
+```{r data-import}
+water_raw <- read.csv(csv_path, na.strings = c("", "NA"))
+dim(water_raw)
+```
+
+The CSV contains nine numeric measurements and one binary label.
+Potability is coded as 0 for not potable and 1 for potable.
+
+### Data cleaning
+
+```{r data-cleaning}
+water_clean <- distinct(water_raw)
+duplicates_removed <- nrow(water_raw) - nrow(water_clean)
+
+# Mark out-of-range pH values as missing before imputation.
+invalid_ph <- which(water_clean$ph < 0 | water_clean$ph > 14)
+water_clean$ph[invalid_ph] <- NA_real_
+
+# Keep observations with a valid Potability label.
+valid_label <- water_clean$Potability %in% c(0, 1)
+invalid_labels <- sum(!valid_label)
+water_clean <- water_clean[valid_label, , drop = FALSE]
+
+# Fill missing measurements with their column medians.
+measurement_columns <- setdiff(names(water_clean), "Potability")
+missing_before <- colSums(is.na(water_clean[measurement_columns]))
+
+for (column in measurement_columns) {
+  values <- water_clean[[column]]
+  if (anyNA(values) && any(!is.na(values))) {
+    water_clean[[column]][is.na(values)] <- median(values, na.rm = TRUE)
+  }
+}
+
+cleaning_summary <- data.frame(
+  Original_rows = nrow(water_raw),
+  Duplicate_rows_removed = duplicates_removed,
+  Invalid_pH_values = length(invalid_ph),
+  Invalid_or_missing_labels_removed = invalid_labels,
+  Cleaned_rows = nrow(water_clean)
+)
+
+knitr::kable(cleaning_summary, caption = "Data cleaning summary")
+
+imputed_columns <- names(missing_before[missing_before > 0])
+missing_summary <- data.frame(
+  Variable = imputed_columns,
+  Before_imputation = unname(missing_before[imputed_columns]),
+  Median_used = sapply(water_clean[imputed_columns], median),
+  After_imputation = unname(colSums(is.na(water_clean[imputed_columns])))
+)
+
+knitr::kable(missing_summary, digits = 3, row.names = FALSE,
+             caption = "Missing measurements and replacement values")
+```
+
+The checks found no exact duplicates, out-of-range pH values or invalid
+potability labels. Median imputation filled 491 missing pH values,
+781 missing Sulfate values and 162 missing Trihalomethanes values.
+All 3,276 rows were retained. Putting many observations at the median
+can narrow the apparent spread and alter correlations, particularly
+for Sulfate, which was missing in 23.8% of rows.
+
+### Summary statistics and pH distribution
+
+```{r summary-statistics}
+measurements <- water_clean[measurement_columns]
+
+water_stats <- data.frame(
+  Variable = measurement_columns,
+  Mean = sapply(measurements, mean, na.rm = TRUE),
+  Median = sapply(measurements, median, na.rm = TRUE),
+  SD = sapply(measurements, sd, na.rm = TRUE),
+  Minimum = sapply(measurements, min, na.rm = TRUE),
+  Maximum = sapply(measurements, max, na.rm = TRUE),
+  row.names = NULL
+)
+
+knitr::kable(water_stats, digits = 2)
+
+potability_counts <- table(water_clean$Potability)
+potability_mode <- names(potability_counts)[
+  potability_counts == max(potability_counts)
+]
+
+ggplot(water_clean, aes(x = ph)) +
+  geom_histogram(bins = 30, fill = "steelblue", color = "white") +
+  labs(title = "Distribution of pH", x = "pH", y = "Number of samples") +
+  theme_minimal()
+```
+
+The most frequent Potability label was **`r paste(potability_mode, collapse = ", ")`**.
+Here, `0` means not potable and `1` means potable.
+
+The pH peak around 7 includes the 491 median-filled values. Solids had
+a mean of 22,014.09 and a median of 20,927.83, consistent with the
+longer upper tail seen in the Solids histogram below.
+
+```{r solids-histogram}
+ggplot(water_clean, aes(Solids)) +
+  geom_histogram(bins = 30, fill = "#187A83", color = "white") +
+  labs(title = "Distribution of Solids", x = "Solids", y = "Samples")
+```
+
+## 2. Exploratory Data Analysis
+
+Use the **Code** buttons to inspect the R commands. The initial checks
+show the cleaned column types, first six rows and descriptive summaries.
+
+```{r explore-data}
+str(water_clean)
+head(water_clean)
+summary(water_clean)
+```
+
+```{r eda-summary}
+water_clean <- water_clean %>%
+  mutate(
+    Potability_group = factor(
+      Potability,
+      levels = c(0, 1),
+      labels = c("Not potable", "Potable")
+    )
+  )
+
+group_summary <- water_clean %>%
+  group_by(Potability_group) %>%
+  summarize(
+    Count = n(),
+    Median_pH = median(ph, na.rm = TRUE),
+    Mean_pH = mean(ph, na.rm = TRUE),
+    Mean_Solids = mean(Solids, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(Percentage = 100 * Count / sum(Count))
+
+knitr::kable(group_summary, digits = 2, caption = "Sample counts and measurements by label")
+
+ggplot(water_clean, aes(x = Potability_group, y = ph, fill = Potability_group)) +
+  geom_boxplot(show.legend = FALSE) +
+  labs(title = "pH by Potability Group", x = "Potability group", y = "pH") +
+  theme_minimal()
+```
+
+Of the samples, 1,998 (61.0%) were labeled not potable and 1,278
+(39.0%) were labeled potable. Both groups had a median pH of 7.037 after
+imputation, and the boxes overlap substantially. The potable group had
+slightly higher mean Solids (22,383.99 versus 21,777.49). These are
+descriptive comparisons of the recorded groups.
+
+```{r correlations}
+cor_matrix <- cor(measurements)
+cor_long <- as.data.frame(as.table(cor_matrix))
+ggplot(cor_long, aes(Var1, Var2, fill = Freq)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = sprintf("%.2f", Freq)), size = 3) +
+  scale_fill_gradient2(low = "#8F4135", mid = "white", high = "#187A83",
+                       limits = c(-1, 1), name = "Pearson r") +
+  coord_equal() +
+  labs(title = "Correlations among water measurements", x = NULL, y = NULL) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1),
+        panel.grid = element_blank())
+```
+
+The largest absolute off-diagonal Pearson correlation was 0.150
+(Sulfate and Solids, r = −0.150). Conductivity and Solids had r = 0.014.
+The scatter plots below show the broad spread of Solids across the
+observed Conductivity range.
+
+## 3. Simple Linear Regression
+
+The model uses **Conductivity** to explain variation in **Solids**.
+
+```{r simple-regression}
+model <- lm(Solids ~ Conductivity, data = water_clean)
+model_summary <- summary(model)
+rmse <- sqrt(mean(residuals(model)^2))
+confint(model)["Conductivity", ]
+
+knitr::kable(
+  coef(model_summary),
+  digits = 4,
+  caption = "Simple linear regression coefficients"
+)
+
+ggplot(water_clean, aes(x = Conductivity, y = Solids)) +
+  geom_point(alpha = 0.18, color = "#187A83", size = 1) +
+  geom_smooth(method = "lm", formula = y ~ x, color = "firebrick") +
+  labs(
+    title = "Simple Linear Regression of Solids on Conductivity",
+    x = "Conductivity",
+    y = "Solids"
+  ) +
+  theme_minimal()
+```
+
+The model's **R² is `r sprintf("%.4f", model_summary$r.squared)`**.
+Conductivity explains about **`r sprintf("%.3f%%", 100 * model_summary$r.squared)`**
+of the observed variation in Solids. The fitted equation is
+**Solids = 21,374.57 + 1.501 × Conductivity**. The slope has a 95%
+confidence interval from −2.217 to 5.218 and a p-value of 0.429.
+The near-flat fit and the in-sample RMSE of 8,766.39 Solids units show
+that Conductivity alone has little predictive value in this sample.
+The shaded band is the 95% confidence interval for the fitted mean.
+
+```{r residual-plot}
+plot(model, which = 1, ask = FALSE, id.n = 0,
+     pch = 16, cex = 0.4, col = adjustcolor("#187A83", alpha.f = 0.25))
+plot(model, which = 2, ask = FALSE, id.n = 0,
+     pch = 16, cex = 0.4, col = adjustcolor("#187A83", alpha.f = 0.35))
+```
+
+Residuals are widely dispersed around zero across the fitted range.
+Residual standard deviations across five equally sized fitted-value
+groups ranged from about 8,291 to 9,113, with no clear monotonic change.
+The upper tail departs from the reference line in the Q–Q plot,
+consistent with larger positive residuals than a normal model would
+suggest. Both regression variables were complete in the original CSV,
+so median imputation did not affect this fit.
+
+## 4. Data Manipulation with dplyr
+
+```{r data-manipulation}
+potable_samples <- water_clean %>%
+  filter(Potability == 1) %>%
+  select(ph, Hardness, Solids, Conductivity) %>%
+  mutate(Solids_per_1000 = Solids / 1000) %>%
+  arrange(desc(Solids))
+
+potable_summary <- potable_samples %>%
+  summarize(
+    Count = n(),
+    Mean_pH = mean(ph, na.rm = TRUE),
+    Mean_Solids = mean(Solids, na.rm = TRUE),
+    Mean_Conductivity = mean(Conductivity, na.rm = TRUE)
+  )
+
+knitr::kable(potable_summary, digits = 2, caption = "Summary of potable samples")
+knitr::kable(head(potable_samples), digits = 2, caption = "Six highest Solids values")
+```
+
+The pipeline retained **`r nrow(potable_samples)`** samples labeled
+potable, created a scaled Solids column, and sorted the rows from
+highest to lowest Solids. The mean Solids among those samples was
+22,383.99. The derived column expresses Solids in thousands of the
+original recorded units.
+
+## 5. Basic Data Visualization with ggplot2
+
+### Bar chart
+
+```{r potability-bar-chart}
+ggplot(group_summary, aes(x = Potability_group, y = Count)) +
+  geom_col(fill = "steelblue") +
+  geom_text(aes(label = Count), vjust = -0.4) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.1))) +
+  labs(title = "Sample Counts by Potability", x = "Potability group", y = "Count") +
+  theme_minimal()
+```
+
+The bar chart shows the imbalance between the two recorded labels.
+
+### Line graph
+
+```{r ph-line-graph}
+ggplot(group_summary, aes(x = Potability_group, y = Mean_pH, group = 1)) +
+  geom_line(color = "steelblue", linewidth = 1) +
+  geom_point(color = "firebrick", size = 3) +
+  labs(title = "Mean pH by Potability Group", x = "Potability group", y = "Mean pH") +
+  theme_minimal()
+```
+
+Mean pH was 7.078 in the not-potable group and 7.069 in the potable
+group, a difference of about 0.009. The line joins two category means.
+
+### Scatter plot
+
+```{r conductivity-scatter-plot}
+ggplot(
+  water_clean,
+  aes(x = Conductivity, y = Solids, color = Potability_group)
+) +
+  geom_point(alpha = 0.35) +
+  labs(
+    title = "Conductivity and Solids by Potability Group",
+    x = "Conductivity",
+    y = "Solids",
+    color = "Potability group"
+  ) +
+  theme_minimal()
+```
+
+The colors overlap across much of the scatter plot, and the point cloud
+shows little linear association between Conductivity and Solids.
+
+## Conclusion
+
+The sample contains more not-potable than potable labels. Median
+imputation preserved all rows but concentrated values near the median
+for three measurements. The pH distributions overlap, and the simple
+regression shows that Conductivity alone explains very little of the
+observed variation in Solids. The potability comparisons describe
+this dataset and use the recorded labels.
+
+## Appendix — Multiple regression
+
+The attached R script also fits a model that adds seven measurements.
+Both models below use the same 3,276 samples.
+
+```{r multiple-regression}
+model_multiple <- lm(
+  Solids ~ Conductivity + ph + Hardness + Chloramines +
+    Sulfate + Organic_carbon + Trihalomethanes + Turbidity,
+  data = water_clean
+)
+multiple_summary <- summary(model_multiple)
+comparison <- data.frame(
+  Model = c("Simple", "Multiple"),
+  R_squared = c(model_summary$r.squared, multiple_summary$r.squared),
+  Adjusted_R_squared = c(model_summary$adj.r.squared,
+                         multiple_summary$adj.r.squared),
+  In_sample_RMSE = c(rmse, sqrt(mean(residuals(model_multiple)^2)))
+)
+knitr::kable(comparison, digits = 5)
+anova(model, model_multiple)
+```
+
+Adding seven predictors improved the in-sample fit (nested F-test,
+p < 0.001), with R² rising to 0.0376. The expanded model still explains
+only 3.76% of the observed variation. Both RMSE values were measured on
+the fitting sample.
+
+### Reproduce the report
+
+Place the R Markdown and original CSV in the same folder. Knit the
+R Markdown in RStudio with the `ggplot2`, `dplyr`, `knitr` and
+`rmarkdown` packages installed. The code is also available in the HTML
+through the **Code** buttons.
